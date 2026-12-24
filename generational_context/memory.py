@@ -88,6 +88,18 @@ class GenerationalMemory:
     def pin_invariant(self, key: str, instruction: str):
         """Pins a Gen-2 Tenured Invariant. Protected from all eviction and compaction."""
         tokens = len(re.findall(r"\w+", instruction))
+        existing_tokens = (
+            self.gen2_invariants[key].tokens if key in self.gen2_invariants else 0
+        )
+        projected = (
+            sum(e.tokens for e in self.gen2_invariants.values())
+            - existing_tokens
+            + tokens
+        )
+        if projected > self.max_working_tokens:
+            raise ValueError(
+                f"Gen-2 invariant overflow: {projected} tokens > max_working_tokens ({self.max_working_tokens})"
+            )
         entry = CacheEntry(
             key=key,
             content=instruction,
@@ -131,12 +143,28 @@ class GenerationalMemory:
         else:
             summary = f"Command `{command}` failed with exit code {exit_code}."
             err_lines = stderr.splitlines() or stdout.splitlines()
+            frame_lines = [
+                l
+                for l in err_lines
+                if re.search(r'(File\s+["\'].+["\'],\s+line\s+\d+|[\w/\\.-]+\.\w+:\d+)', l)
+            ]
             signatures = [
                 l
                 for l in err_lines
-                if re.search(r"(Error|Exception|FAILED|fatal):", l, re.IGNORECASE)
+                if re.search(
+                    r"(?:(?:Error|Exception|FAILED|fatal)\s*:|\.errors?\.\w+\s*:)",
+                    l,
+                    re.IGNORECASE,
+                )
             ]
-            critical_lines = signatures[-3:] if signatures else err_lines[-2:]
+            # Keep exact failing frame + final error signature(s) without losing line numbers
+            picked: List[str] = []
+            if frame_lines:
+                picked.append(frame_lines[-1])
+            for sig in signatures[-2:]:
+                if sig not in picked:
+                    picked.append(sig)
+            critical_lines = picked if picked else err_lines[-2:]
 
         distilled_text = f"[{summary}]\n" + "\n".join(
             f"  > {l}" for l in critical_lines
@@ -290,8 +318,13 @@ class GenerationalMemory:
         gen0_entries = [e for e in active_entries if e.tier == "gen0"]
 
         if gen1_entries:
+            # Select highest Information Density (IDS) hypotheses so AWE controls prompt admission
+            top_gen1 = sorted(
+                gen1_entries,
+                key=lambda e: (-e.information_density, e.key),
+            )[:3]
             sec_gen1 = "=== ACTIVE WORKING HYPOTHESES (GEN-1) ===\n" + "\n".join(
-                f"{e.content}" for e in gen1_entries[-3:]
+                f"{e.content}" for e in top_gen1
             )
             sections.append(sec_gen1)
 

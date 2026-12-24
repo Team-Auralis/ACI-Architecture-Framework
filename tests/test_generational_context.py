@@ -185,11 +185,64 @@ class TestContextOSIntegration(unittest.TestCase):
             "run", stdout="", stderr="ConnectionRefusedError: port 6379", exit_code=1
         )
 
-        # Record repetitive hypothesis closely aligned with error
-        loop_detected = cos.record_reasoning(
+        # First mention of the failure is a valid diagnosis, not a loop
+        first = cos.record_reasoning(
             "The ConnectionRefusedError port 6379 must be resolved in redis config."
         )
-        self.assertIsInstance(loop_detected, bool)
+        self.assertFalse(first)
+        # Repeating the same error-gravitated hypothesis triggers the flush
+        second = cos.record_reasoning(
+            "The ConnectionRefusedError port 6379 must be resolved in redis config."
+        )
+        self.assertTrue(second)
+
+    def test_record_reasoning_advances_turn_once(self):
+        cos = ContextOS(goal="Fix bug", egi_threshold=0.95)
+        before = cos.memory._turn_counter
+        flushed = cos.record_reasoning("Check config path first.")
+        self.assertFalse(flushed)
+        self.assertEqual(cos.memory._turn_counter, before + 1)
+
+    def test_pin_invariant_rejects_overflow(self):
+        mem = GenerationalMemory(max_working_tokens=5)
+        with self.assertRaises(ValueError):
+            mem.pin_invariant("too_big", "one two three four five six seven")
+
+    def test_distillation_preserves_failing_frame_line(self):
+        cos = ContextOS(goal="Fix crash")
+        tb = (
+            "Traceback (most recent call last):\n"
+            '  File "app/router.py", line 12, in dispatch\n'
+            '  File "app/auth.py", line 87, in verify_token\n'
+            "KeyError: 'sub'"
+        )
+        obs = cos.observe_tool("pytest", stdout="", stderr=tb, exit_code=1)
+        joined = "\n".join(obs.critical_lines)
+        self.assertIn("app/auth.py", joined)
+        self.assertIn("line 87", joined)
+        self.assertIn("KeyError: 'sub'", joined)
+
+    def test_distillation_preserves_qualified_db_error(self):
+        cos = ContextOS(goal="Fix checkout")
+        tb = (
+            '  File "app/checkout.py", line 142, in create_order\n'
+            "psycopg.errors.UndefinedColumn: column orders.currency_code does not exist"
+        )
+        obs = cos.observe_tool("pytest", stdout="", stderr=tb, exit_code=1)
+        joined = "\n".join(obs.critical_lines)
+        self.assertIn("checkout.py", joined)
+        self.assertIn("UndefinedColumn", joined)
+        self.assertIn("currency_code", joined)
+
+    def test_compile_active_context_ranks_gen1_by_ids(self):
+        mem = GenerationalMemory(max_working_tokens=4000, gen0_ttl_turns=2)
+        mem.record_hypothesis("low signal note A")
+        mem.record_attention("hyp_1", attention_weight=0.99, entropy=0.05)
+        mem.record_hypothesis("recent noise B")
+        mem.record_hypothesis("recent noise C")
+        mem.record_hypothesis("recent noise D")
+        compiled = mem.compile_active_context()
+        self.assertIn("low signal note A", compiled)
 
 
 class TestCICCrypto(unittest.TestCase):

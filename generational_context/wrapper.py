@@ -49,10 +49,21 @@ class ContextOS:
     def record_reasoning(self, hypothesis: str) -> bool:
         """
         Records the model's hypothesis and checks for Error Gravitation.
+        Flushes only on *repeated* error-gravitated hypotheses, never on the
+        first legitimate diagnosis referencing a failure trace.
         Returns True if an attractor loop was detected and flushed.
         """
+        from .memory import cosine_sim, hash_embed
+
         egi = self.memory.check_error_gravitation(hypothesis)
-        if egi > self.memory.egi_threshold:
+        is_repeated = False
+        if egi > self.memory.egi_threshold and self.memory.diagnostic_hypotheses:
+            cand_vec = hash_embed(hypothesis)
+            is_repeated = any(
+                cosine_sim(cand_vec, hash_embed(prev)) > self.memory.egi_threshold
+                for prev in self.memory.diagnostic_hypotheses
+            )
+        if is_repeated:
             self.memory.break_attractor_loop()
             if hasattr(self.memory, "advance_turn"):
                 self.memory.advance_turn(1)
@@ -60,11 +71,6 @@ class ContextOS:
                 self.memory._turn_counter += 1
             return True
         self.memory.record_hypothesis(hypothesis)
-        # Advance turn counter for Gen-0 TTL (best-effort)
-        if hasattr(self.memory, "advance_turn"):
-            self.memory.advance_turn(1)
-        elif hasattr(self.memory, "_turn_counter"):
-            self.memory._turn_counter += 1
         return False
 
     def compile_prompt(self, user_prompt: str = "") -> str:
