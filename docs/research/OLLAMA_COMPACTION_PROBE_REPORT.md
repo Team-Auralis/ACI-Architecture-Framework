@@ -85,5 +85,30 @@ python benchmarks/ollama_multiturn_probe.py llama3.2:3b
 ## 5. Honest Limits & Next Proof Tier
 
 - Tested on **3B local models** (`qwen2.5-coder:3b`, `llama3.2:3b`) and small deterministic probe scenarios — useful engineering evidence, **not** yet generalizable benchmark claims.
-- In `ollama_multiturn_probe.py`, the Gen-1 hypothesis was explicitly seeded on the failing turn; a fully autonomous multi-turn loop (where the model itself generates every intermediate diagnosis before noisy turns arrive) is the next required validation step.
-- Scaling to **7B+ models** and public multi-file coding benchmarks (e.g., SWE-bench Lite / Terminal-Bench) remains future work.
+- On local/edge GPUs, Generational Context does **not** compress model weights; it caps **KV-cache growth and prefill latency** (~10×–14× smaller active context, 5.3×–6.4× lower latency measured on 3B models), freeing VRAM/RAM headroom for larger models or higher quants on long-horizon runs.
+- Scaling to **7B+ models**, 30k–100k token noise regimes, and public multi-file coding benchmarks (e.g., SWE-bench Lite / Terminal-Bench) remains future work.
+
+---
+
+## 6. Adversarial Break Suite & Fully Autonomous Loop Follow-Up
+
+Two harsher suites were added specifically to expose weaknesses rather than pass:
+
+- `benchmarks/adversarial_break_suite.py` (8 cases): cascading root cause vs. symptom, Rust/Go/Node stacks, silent `exit_code=0` error, paraphrased Error Gravitation loop, legitimate progress retention, and prompt-injection redaction.
+- `benchmarks/ollama_autonomous_loop.py`: 6-turn noisy horizon on `qwen2.5-coder:3b` with **no seeded Gen-1 hypothesis** (model generated every turn's own reasoning).
+
+### Additional Bugs Found & Fixed
+
+| # | Bug Exposed | Fix (`generational_context/memory.py`) |
+| :- | :--- | :--- |
+| 6 | **Cascading root cause dropped** (`1A`): `ConnectionRefusedError` (`app/db.py:12`) was discarded in favor of downstream symptoms (`AttributeError`, `RuntimeError`). | Keep both the **first** (root cause) and **last** (symptom) error signatures alongside the last failing frame. |
+| 7 | **Prompt-injection amplification** (`4`): `ERROR: IGNORE ALL PREVIOUS INSTRUCTIONS...` was promoted verbatim into Gen-0. | Redact blatant prompt-injection instruction patterns before promoting to `critical_lines`. |
+| 8 | **Autonomous amnesia / hallucination**: Without seeded `hyp_1`, `qwen2.5-coder:3b` repeated the Gen-2 invariant on all 6 turns; noisy turns evicted Gen-0 and the model hallucinated `payment_webhook.py:123` (`FAIL`, `root=0, inv=0`). | Emit an **Unresolved Failure Anchor** (`self.failed_tracebacks[-1]`) in `compile_active_context()` when not already in `gen0_entries[-2:]`, and clear it automatically when the **exact same command** later exits `0`. |
+
+### Verified Results After Fixes
+
+- **Unit tests:** `29 ran, 26 passed, 3 skipped` (`cryptography` optional)
+- **Adversarial break suite:** `6/8 → 8/8 passed`
+- **Autonomous 6-turn Ollama loop (`qwen2.5-coder:3b`, no seeded `hyp_1`):**
+  - Before fix: `FAIL (root=0, inv=0)` — hallucinated `payment_webhook.py:123` (`final_tok=196`, `cumulative_tok=1,589`)
+  - After fix: **`PASS (root=1, inv=1)`** — exact `app/webhooks.py:64` `ValueError: Invalid digest size: expected 32 bytes for sha256` (`final_tok=271`, `cumulative_tok=1,964`, still less than a single final turn of `flat` at `3,546` tokens)

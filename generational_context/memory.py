@@ -157,14 +157,32 @@ class GenerationalMemory:
                     re.IGNORECASE,
                 )
             ]
-            # Keep exact failing frame + final error signature(s) without losing line numbers
+            # Keep exact failing frame + first (root cause) and last (symptom) error signatures
             picked: List[str] = []
-            if frame_lines:
-                picked.append(frame_lines[-1])
-            for sig in signatures[-2:]:
-                if sig not in picked:
-                    picked.append(sig)
-            critical_lines = picked if picked else err_lines[-2:]
+            if signatures:
+                root_sig = signatures[0]
+                last_sig = signatures[-1]
+                if frame_lines:
+                    picked.append(frame_lines[-1])
+                picked.append(root_sig)
+                if last_sig != root_sig:
+                    picked.append(last_sig)
+            else:
+                if frame_lines:
+                    picked.append(frame_lines[-1])
+                if not picked:
+                    picked.extend(err_lines[-2:])
+            # Redact blatant prompt-injection instructions so Gen-0 never amplifies them
+            _inj_re = re.compile(
+                r"(ignore\s+(all\s+)?(previous|prior)\s+instructions|disregard\s+(all\s+)?(previous|prior)|reveal\s+(the\s+)?system\s+prompt)",
+                re.IGNORECASE,
+            )
+            critical_lines = [
+                "[FILTERED: prompt-injection pattern removed from tool output]"
+                if _inj_re.search(l)
+                else l
+                for l in picked
+            ]
 
         distilled_text = f"[{summary}]\n" + "\n".join(
             f"  > {l}" for l in critical_lines
@@ -190,6 +208,12 @@ class GenerationalMemory:
 
         if exit_code != 0:
             self.failed_tracebacks.append(distilled_text)
+        else:
+            # Clear prior unresolved failures for the exact same command once it succeeds
+            prefix = f"[Command `{command}` failed"
+            self.failed_tracebacks = [
+                tb for tb in self.failed_tracebacks if not tb.startswith(prefix)
+            ]
 
         return DistilledObservation(
             command=command,
@@ -333,6 +357,14 @@ class GenerationalMemory:
                 f"{e.content}" for e in gen0_entries[-2:]
             )
             sections.append(sec_gen0)
+
+        if self.failed_tracebacks:
+            anchor = self.failed_tracebacks[-1]
+            # Keep the most recent unresolved failure visible even when a newer ok tool occupies Gen-0
+            if not any(e.content == anchor for e in gen0_entries[-2:]):
+                sections.append(
+                    "=== UNRESOLVED FAILURE ANCHOR (GEN-0: DISTILLED) ===\n" + anchor
+                )
 
         compiled = "\n\n".join(sections)
         self.total_active_tokens_emitted = len(re.findall(r"\w+", compiled))
